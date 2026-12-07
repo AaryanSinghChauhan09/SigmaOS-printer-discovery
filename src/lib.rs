@@ -1,240 +1,358 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-printer-discovery: printer discovery component model.
+//! SigmaOS-printer-discovery: real printer discovery backends.
 //!
-//! Real implementation: discoverys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - `lpinfo -v` device-URI enumeration (CUPS).
+//! - `avahi-browse -rt _ipp._tcp` mDNS/IPPS service discovery with TXT
+//!   capability records (URF, pdl, UUID, ...).
+//! - `hp-probe -bnet|-busb` bounded HP discovery (hplip).
+//!
+//! Env overrides: `SIGMAOS_LPINFO`, `SIGMAOS_AVAHI_BROWSE`,
+//! `SIGMAOS_HP_PROBE`, `SIGMAOS_AVAHI_RESOLVE`.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Discovery {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn bin(env: &str, default: &str) -> PathBuf {
+    std::env::var(env)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(default))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Run a short-lived command, return stdout.
+fn run(env: &str, default: &str, args: &[&str]) -> io::Result<String> {
+    let out = Command::new(bin(env, default))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "{default} {} failed",
+            args.join(" ")
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-#[derive(Debug)]
-pub enum PrinterDiscoveryError {
-    EmptyDiscoveryName,
-    DuplicateDiscovery(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Spawn a long-running command; caller kills via `finish_bounded`.
+fn spawn(env: &str, default: &str, args: &[&str]) -> io::Result<Child> {
+    Command::new(bin(env, default))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
-impl fmt::Display for PrinterDiscoveryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyDiscoveryName => write!(f, "discovery name must not be empty"),
-            Self::DuplicateDiscovery(id) => write!(f, "duplicate discovery {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Wait up to `dur` for `child`, then SIGTERM; returns collected stdout.
+fn finish_bounded(mut child: Child, dur: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + dur;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
         }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    let mut out = String::new();
+    use std::io::Read;
+    if let Some(mut so) = child.stdout.take() {
+        so.read_to_string(&mut out)?;
+    }
+    Ok(out)
 }
 
-impl std::error::Error for PrinterDiscoveryError {}
+// ---------- lpinfo -v ----------
 
-pub struct PrinterDiscovery {
-    pub name: String,
-    discoverys: BTreeMap<String, Discovery>,
-    events: BTreeMap<String, Event>,
+/// A device URI reported by `lpinfo -v`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceUri {
+    /// Transport class: `network`, `direct`, `serial`, ...
+    pub class: String,
+    /// Scheme inside the URI (`ipp`, `ipps`, `lpd`, `socket`, `usb`, ...).
+    pub scheme: String,
+    /// Full URI/target string as printed.
+    pub uri: String,
 }
 
-impl PrinterDiscovery {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            discoverys: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_discovery(&mut self, item: Discovery) -> Result<(), PrinterDiscoveryError> {
-        if item.name.trim().is_empty() {
-            return Err(PrinterDiscoveryError::EmptyDiscoveryName);
-        }
-        let id = item.id.clone();
-        if self.discoverys.contains_key(&id) {
-            return Err(PrinterDiscoveryError::DuplicateDiscovery(id.clone()));
-        }
-        self.discoverys.insert(id, item);
-        Ok(())
-    }
-
-    pub fn discovery_count(&self) -> usize {
-        self.discoverys.len()
-    }
-
-    pub fn get_discovery(&self, id: &str) -> Option<&Discovery> {
-        self.discoverys.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), PrinterDiscoveryError> {
-        if event.subject.trim().is_empty() {
-            return Err(PrinterDiscoveryError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn discoverys(&self) -> impl Iterator<Item = &Discovery> {
-        self.discoverys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.discoverys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, PrinterDiscoveryError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(PrinterDiscoveryError::Io(e)),
+/// Parse `lpinfo -v` output:
+/// `network ipp://192.168.1.5/ipp/print`
+/// `direct usb://Canon/MF240?serial=...`
+pub fn parse_lpinfo_v(text: &str) -> Vec<DeviceUri> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut it = line.splitn(2, char::is_whitespace);
+        let (Some(class), Some(rest)) = (it.next(), it.next()) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || PrinterDiscoveryError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_discovery(Discovery {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let scheme = rest
+            .split("://")
+            .next()
+            .or_else(|| rest.split(':').next())
+            .unwrap_or("")
+            .to_string();
+        // dnssd://Canon%20MF240._ipp._tcp.local/?uuid=... — extract the
+        // `_<type>._tcp` service token.
+        let scheme = if scheme == "dnssd" {
+            dnssd_service(rest).unwrap_or_else(|| "dnssd".to_string())
+        } else {
+            scheme
+        };
+        out.push(DeviceUri {
+            class: class.to_string(),
+            scheme,
+            uri: rest.to_string(),
+        });
+    }
+    out
+}
+
+/// Extract `_<type>._tcp` (or `_udp`) service token from a dnssd:// URI.
+fn dnssd_service(uri: &str) -> Option<String> {
+    let after = uri.split("://").nth(1)?;
+    for suffix in ["._tcp", "._udp"] {
+        if let Some(pos) = after.find(suffix) {
+            // service starts at the '_' before the last '.' preceding pos
+            let before = &after[..pos + suffix.len()];
+            if let Some(dot) = before[..pos].rfind('.') {
+                return Some(before[dot + 1..].to_string());
             }
         }
-        Ok(store)
     }
+    None
+}
+
+/// Enumerate CUPS device URIs via `lpinfo -v`.
+pub fn cups_devices() -> io::Result<Vec<DeviceUri>> {
+    Ok(parse_lpinfo_v(&run("SIGMAOS_LPINFO", "lpinfo", &["-v"])?))
+}
+
+// ---------- avahi-browse -rt _ipp._tcp ----------
+
+/// A discovered IPP printer service.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiscoveredPrinter {
+    /// mDNS instance name (e.g. `Canon MF240`).
+    pub name: String,
+    /// Interface the browse ran on.
+    pub interface: String,
+    /// Address family (IPv4/IPv6).
+    pub proto: String,
+    /// Hostname (`hostname = [x.local]`).
+    pub hostname: Option<String>,
+    /// IP address.
+    pub address: Option<String>,
+    /// Service port.
+    pub port: Option<u16>,
+    /// TXT record key/value pairs.
+    pub txt: BTreeMap<String, String>,
+}
+
+/// Parse `avahi-browse -rt _ipp._tcp` output. Handles `+`/`=`/`-`/`~`
+/// event lines and indented `key = [value]` attribute lines that follow
+/// a `=` (found) event.
+pub fn parse_avahi_browse(text: &str) -> Vec<DiscoveredPrinter> {
+    let mut printers: Vec<DiscoveredPrinter> = Vec::new();
+    // index of the printer currently receiving attribute lines
+    let mut cur: Option<usize> = None;
+    for line in text.lines() {
+        if line.starts_with('=') || line.starts_with('+') {
+            // `= iface proto name service domain` — service may be two
+            // words ("Internet Printer") in -r mode or one token
+            // ("_ipp._tcp") in -t mode; name may contain spaces.
+            let toks: Vec<&str> = line[1..].split_whitespace().collect();
+            // Determine how many trailing tokens are service+domain.
+            let trail = if toks.len() >= 2 && toks[toks.len() - 2].contains("_tcp") {
+                2 // -t browse: name _ipp._tcp domain
+            } else {
+                3 // -r resolve: name "Internet Printer" domain
+            };
+            if toks.len() > trail + 1 {
+                let name = toks[2..toks.len() - trail].join(" ");
+                if line.starts_with('=') {
+                    // Resolve event — update existing or append.
+                    if let Some(i) = printers.iter().position(|p| p.name == name) {
+                        cur = Some(i);
+                    } else {
+                        printers.push(DiscoveredPrinter {
+                            name,
+                            interface: toks[0].to_string(),
+                            proto: toks[1].to_string(),
+                            ..Default::default()
+                        });
+                        cur = Some(printers.len() - 1);
+                    }
+                } else {
+                    cur = None;
+                }
+            }
+            continue;
+        }
+        if line.starts_with('-') || line.starts_with('~') {
+            cur = None;
+            continue;
+        }
+        // Indented `key = [value]` attribute lines.
+        let t = line.trim();
+        if let Some((k, v)) = t.split_once(" = [") {
+            if let Some(i) = cur {
+                let key = k.trim().to_string();
+                let value = v.trim_end_matches(']').trim().to_string();
+                let p = &mut printers[i];
+                match key.as_str() {
+                    "hostname" => p.hostname = Some(value),
+                    "address" => p.address = Some(value),
+                    "port" => p.port = value.parse().ok(),
+                    "txt" => {
+                        // txt = ["k=v" "k2=v2"] — quoted pairs
+                        for pair in value.split("\" \"") {
+                            let pair = pair.trim_matches('"');
+                            if let Some((tk, tv)) = pair.split_once('=') {
+                                p.txt.insert(tk.to_string(), tv.to_string());
+                            }
+                        }
+                    }
+                    _ => {
+                        p.txt.insert(key, value);
+                    }
+                }
+            }
+        }
+    }
+    printers
+}
+
+/// Browse `_ipp._tcp` for `dur` seconds (avahi-browse runs until killed).
+pub fn discover_ipp(dur: Duration) -> io::Result<Vec<DiscoveredPrinter>> {
+    let child = spawn(
+        "SIGMAOS_AVAHI_BROWSE",
+        "avahi-browse",
+        &["-rt", "_ipp._tcp"],
+    )?;
+    let out = finish_bounded(child, dur)?;
+    Ok(parse_avahi_browse(&out))
+}
+
+/// Resolve an mDNS hostname via `avahi-resolve -n`.
+pub fn resolve_host(name: &str) -> io::Result<Vec<String>> {
+    let out = run("SIGMAOS_AVAHI_RESOLVE", "avahi-resolve", &["-n", name])?;
+    // `name.local	192.168.1.91` possibly multiple lines
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1).map(|s| s.to_string()))
+        .collect())
+}
+
+// ---------- hp-probe ----------
+
+/// Strip ANSI escape sequences from hp-probe output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC '[' params final-byte(@-~). Other ESC forms: skip
+            // the single following byte.
+            if let Some('[') = chars.next() {
+                for c2 in chars.by_ref() {
+                    if ('@'..='~').contains(&c2) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Run `hp-probe` bounded. `busb`/`bnet` selects the bus.
+pub fn hp_probe(bus: &str, dur: Duration) -> io::Result<String> {
+    let flag = match bus {
+        "usb" => "-busb",
+        "net" => "-bnet",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bus must be usb|net",
+            ))
+        }
+    };
+    let child = spawn("SIGMAOS_HP_PROBE", "hp-probe", &[flag])?;
+    let out = finish_bounded(child, dur)?;
+    Ok(strip_ansi(&out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_discovery(id: &str, name: &str) -> Discovery {
-        Discovery {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_lpinfo() {
+        let text = "network http\nnetwork beh\nnetwork socket\ndirect hp\nnetwork ipps\n\
+                    direct usb://Canon/MF240?serial=XYZ\n\
+                    network dnssd://Canon%20MF240._ipp._tcp.local/?uuid=abc\n";
+        let devs = parse_lpinfo_v(text);
+        assert_eq!(devs.len(), 7);
+        assert_eq!(devs[0].class, "network");
+        assert_eq!(devs[0].scheme, "http");
+        assert_eq!(devs[5].class, "direct");
+        assert_eq!(devs[5].scheme, "usb");
+        assert_eq!(devs[6].scheme, "_ipp._tcp"); // dnssd service token
     }
 
     #[test]
-    fn test_create() {
-        let m = PrinterDiscovery::new("PrinterDiscovery");
-        assert_eq!(m.name, "PrinterDiscovery");
-        assert_eq!(m.discovery_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_avahi_real_shape() {
+        let text = "+ wlp0s20f3 IPv4 Canon MF240                                   Internet Printer     local\n\
+                    = wlp0s20f3 IPv4 Canon MF240                                   Internet Printer     local\n\
+                    \t hostname = [Canonc76deb.local]\n\
+                    \t address = [192.168.1.91]\n\
+                    \t port = [631]\n\
+                    \t txt = [\"kind=document\" \"URF=V1.5,W8\" \"pdl=application/pdf\" \"ty=Canon MF240 Series\" \"note=\"]\n";
+        let ps = parse_avahi_browse(text);
+        assert_eq!(ps.len(), 1);
+        let p = &ps[0];
+        assert_eq!(p.name, "Canon MF240");
+        assert_eq!(p.interface, "wlp0s20f3");
+        assert_eq!(p.proto, "IPv4");
+        assert_eq!(p.hostname.as_deref(), Some("Canonc76deb.local"));
+        assert_eq!(p.address.as_deref(), Some("192.168.1.91"));
+        assert_eq!(p.port, Some(631));
+        assert_eq!(p.txt.get("URF").map(|s| s.as_str()), Some("V1.5,W8"));
+        assert_eq!(
+            p.txt.get("pdl").map(|s| s.as_str()),
+            Some("application/pdf")
+        );
+        assert_eq!(p.txt.get("note").map(|s| s.as_str()), Some(""));
     }
 
     #[test]
-    fn test_add_discovery() {
-        let mut m = PrinterDiscovery::new("PrinterDiscovery");
-        m.add_discovery(sample_discovery("a1", "Alpha")).unwrap();
-        assert_eq!(m.discovery_count(), 1);
-        assert!(m.get_discovery("a1").is_some());
+    fn avahi_removal_clears_cur() {
+        let text = "= eth0 IPv4 Printer One _ipp._tcp local\n\
+                    \t address = [10.0.0.5]\n\
+                    - eth0 IPv4 Printer One _ipp._tcp local\n\
+                    \t address = [10.0.0.9]\n";
+        let ps = parse_avahi_browse(text);
+        // attr line after '-' must not attach to printer one
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].address.as_deref(), Some("10.0.0.5"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = PrinterDiscovery::new("PrinterDiscovery");
-        assert!(m.add_discovery(sample_discovery("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = PrinterDiscovery::new("PrinterDiscovery");
-        m.add_discovery(sample_discovery("x", "One")).unwrap();
-        assert!(m.add_discovery(sample_discovery("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = PrinterDiscovery::new("PrinterDiscovery");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn strip_ansi_works() {
+        let s = strip_ansi("\u{1b}[01mHello\u{1b}[0m world");
+        assert_eq!(s, "Hello world");
     }
 }

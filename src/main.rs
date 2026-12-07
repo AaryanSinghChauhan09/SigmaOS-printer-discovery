@@ -1,164 +1,110 @@
-//! SigmaOS-printer-discovery — CLI over the persistent discovery store.
+//! SigmaOS-printer-discovery — CLI over real discovery backends.
 //!
 //! Commands:
-//!   discovery add <id> <name> [kind] [detail]
-//!   discovery list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_PRINTER_DISCOVERY_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/printer-discovery.db`.
+//!   devices                 CUPS device URIs (lpinfo -v)
+//!   discover [secs]         mDNS IPP browse (avahi-browse, default 5s)
+//!   resolve <name>          resolve mDNS hostname (avahi-resolve -n)
+//!   hp <usb|net> [secs]     hp-probe bounded (default 15s)
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use printer_discovery::{Discovery, Event, PrinterDiscovery};
+use printer_discovery::{cups_devices, discover_ipp, hp_probe, resolve_host};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-printer-discovery: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
+fn usage() -> ExitCode {
     eprintln!(
-        "usage: sigmaos-printer-discovery [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 discovery add <id> <name> [kind] [detail]\n\
-         \x20 discovery list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+        "usage: sigmaos-printer-discovery <devices|discover [secs]|resolve <name>|hp <usb|net> [secs]>"
     );
-    std::process::exit(2);
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_PRINTER_DISCOVERY_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/printer-discovery.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/printer-discovery.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("printer-discovery.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn secs_arg(args: &[String], idx: usize, default: u64) -> Duration {
+    Duration::from_secs(
+        args.get(idx)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default),
+    )
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match PrinterDiscovery::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "discovery" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_discovery(Discovery {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "devices" => match cups_devices() {
+            Ok(devs) => {
+                for d in devs {
+                    println!("{:<8} {:<10} {}", d.class, d.scheme, d.uri);
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.discoverys() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(format!("lpinfo -v failed: {e}")),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "discover" => match discover_ipp(secs_arg(&args, 1, 5)) {
+            Ok(ps) => {
+                if ps.is_empty() {
+                    println!("(no IPP printers discovered)");
                 }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+                for p in ps {
+                    println!(
+                        "{} [{} {}] host={} addr={} port={}",
+                        p.name,
+                        p.interface,
+                        p.proto,
+                        p.hostname.as_deref().unwrap_or("-"),
+                        p.address.as_deref().unwrap_or("-"),
+                        p.port.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+                    );
+                    if !p.txt.is_empty() {
+                        let caps: Vec<String> = p
+                            .txt
+                            .iter()
+                            .filter(|(k, _)| {
+                                matches!(k.as_str(), "ty" | "mfg" | "mdl" | "URF" | "pdl" | "UUID")
+                            })
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        if !caps.is_empty() {
+                            println!("    {}", caps.join(" "));
+                        }
+                    }
                 }
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(e) => fail(format!("avahi-browse failed: {e}")),
         },
-        "stats" => {
-            println!("discoverys: {}", store.discovery_count());
-            println!("events: {}", store.event_count());
+        "resolve" => {
+            let Some(name) = args.get(1) else {
+                return usage();
+            };
+            match resolve_host(name) {
+                Ok(addrs) => {
+                    for a in addrs {
+                        println!("{a}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("avahi-resolve failed: {e}")),
+            }
+        }
+        "hp" => {
+            let Some(bus) = args.get(1) else {
+                return usage();
+            };
+            match hp_probe(bus, secs_arg(&args, 2, 15)) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("hp-probe failed: {e}")),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
