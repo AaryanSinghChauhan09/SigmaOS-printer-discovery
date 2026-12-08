@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-printer-discovery — CLI over real discovery backends.
 //!
 //! Commands:
