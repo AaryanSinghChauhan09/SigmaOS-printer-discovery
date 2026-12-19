@@ -1,6 +1,6 @@
 ---
 name: sigmaos-printer-discovery-maintenance
-description: Maintain SigmaOS-printer-discovery (system): Printer Discovery
+description: "Maintain SigmaOS-printer-discovery (system): Printer Discovery"
 ---
 
 # SigmaOS-printer-discovery Maintenance & Parity Skill
