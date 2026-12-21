@@ -7,7 +7,7 @@ description = "Printer Discovery"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-printer-discovery"]
 depends_on = []
 
 [maturity]
