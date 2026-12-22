@@ -4,7 +4,7 @@ Printer Discovery
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-printer-discovery`
 - **Maturity:** Implemented
 - **Language:** rust
 
