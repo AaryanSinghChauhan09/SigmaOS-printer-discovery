@@ -3,7 +3,7 @@ name = "SigmaOS-printer-discovery"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Printer Discovery"
+description = "Real printer discovery backends."
 upstream = []
 
 [contract]

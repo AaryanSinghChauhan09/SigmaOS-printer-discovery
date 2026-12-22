@@ -1,10 +1,10 @@
 # SigmaOS-printer-discovery
 
-Printer Discovery
+Real printer discovery backends.
 
 ## Overview
 
-`SigmaOS-printer-discovery` — Printer Discovery. It follows the fleet-wide
+`SigmaOS-printer-discovery` — Real printer discovery backends.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

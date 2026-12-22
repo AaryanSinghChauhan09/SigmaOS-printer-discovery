@@ -1,6 +1,6 @@
 # SigmaOS-printer-discovery
 
-- **Description:** Printer Discovery
+- **Description:** Real printer discovery backends.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~470 non-empty LOC
 - **Tests:** `tests/` present

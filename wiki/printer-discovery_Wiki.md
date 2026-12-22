@@ -1,6 +1,6 @@
 # SigmaOS-printer-discovery Component Wiki
 
-Printer Discovery
+Real printer discovery backends.
 
 ## Component contract
 

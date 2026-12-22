@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Printer Discovery
+- **Description:** Real printer discovery backends.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-printer-discovery` · Version `0.1.0` · Kind `printing` · Category `Printing`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
